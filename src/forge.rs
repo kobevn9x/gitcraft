@@ -196,6 +196,16 @@ pub fn location(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && path.contains('/')).then(|| (host.to_lowercase(), path.to_owned()))
 }
 
+/// The repository's web page: `https://host/owner/repo` from `origin` (or the first remote).
+pub fn web_url(remotes: &[Remote]) -> Option<String> {
+    let remote = remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| remotes.first())?;
+    let (host, path) = location(&remote.url)?;
+    Some(format!("https://{host}/{path}"))
+}
+
 /// GitHub accounts' avatars by commit email, from the repository's latest commits (the API ties
 /// each commit to the account its email belongs to). Through `gh` when it's installed (private
 /// repositories, higher limits), else GitHub's public API.
@@ -260,6 +270,27 @@ mod tests {
             Some(("gitlab.example.org".to_owned(), "group/sub/proj".to_owned()))
         );
         assert_eq!(location("/srv/git/repo.git"), None);
+    }
+
+    #[test]
+    fn web_urls() {
+        let r = |name: &str, url: &str| Remote {
+            name: name.into(),
+            url: url.into(),
+        };
+        assert_eq!(
+            web_url(&[r("origin", "git@github.com:owner/repo.git")]),
+            Some("https://github.com/owner/repo".to_owned())
+        );
+        assert_eq!(
+            web_url(&[
+                r("up", "https://github.com/x/y"),
+                r("origin", "https://github.com/a/b.git")
+            ]),
+            Some("https://github.com/a/b".to_owned())
+        );
+        assert_eq!(web_url(&[r("origin", "/srv/git/repo.git")]), None);
+        assert_eq!(web_url(&[]), None);
     }
 
     #[test]
