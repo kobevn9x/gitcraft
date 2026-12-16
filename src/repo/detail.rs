@@ -580,18 +580,33 @@ impl RepoTab {
                 }
 
                 let unstaged = &self.work.unstaged;
+                let selected_files: Vec<_> = self
+                    .work
+                    .unstaged
+                    .iter()
+                    .chain(&self.work.staged)
+                    .filter(|f| self.staged_discard_selection.contains(&f.path))
+                    .cloned()
+                    .collect();
                 let (stage_all, discard_all) = list_header(
                     ui,
                     "UNSTAGED",
                     unstaged.len(),
                     (!unstaged.is_empty() && idle).then_some("Stage all"),
-                    (!unstaged.is_empty() && idle).then_some("Discard all…"),
+                    (idle && !selected_files.is_empty())
+                        .then_some("Discard selected…")
+                        .or((!unstaged.is_empty() && idle).then_some("Discard all…")),
                 );
                 if stage_all {
                     acts.push(stage_action("Stage all", vec![vec!["add", "-A"]]));
                 }
                 if discard_all {
-                    acts.push(Action::Dialog(discard_all_dialog(unstaged)));
+                    acts.push(Action::Dialog(if selected_files.is_empty() {
+                        discard_all_dialog(unstaged)
+                    } else {
+                        discard_selected_dialog(&selected_files)
+                    }));
+                    self.staged_discard_selection.clear();
                 }
                 for f in unstaged {
                     match self.work_row(
@@ -601,6 +616,9 @@ impl RepoTab {
                         &[("undo-2", "Discard changes…"), ("plus", "Stage")],
                         true,
                     ) {
+                        RowClick::Open if ui.input(|i| i.modifiers.ctrl) => {
+                            toggle_discard_selection(&mut self.staged_discard_selection, &f.path)
+                        }
                         RowClick::Open => acts.push(Action::OpenDiff(DiffKey::Work(f.clone()))),
                         RowClick::Button(0) => acts.push(Action::Dialog(discard_dialog(f))),
                         RowClick::Button(_) => {
@@ -614,8 +632,9 @@ impl RepoTab {
                 }
 
                 let staged = self.work.staged.clone();
-                self.staged_discard_selection
-                    .retain(|path| staged.iter().any(|f| &f.path == path));
+                self.staged_discard_selection.retain(|path| {
+                    self.work.staged.iter().chain(&self.work.unstaged).any(|f| &f.path == path)
+                });
                 let (unstage_all, discard_selected) = list_header(
                     ui,
                     "STAGED",
@@ -639,15 +658,10 @@ impl RepoTab {
                     self.staged_discard_selection.clear();
                 }
                 for f in &staged {
-                    let mut selected = self.staged_discard_selection.contains(&f.path);
-                    if ui.checkbox(&mut selected, format!("Select {}", f.path)).changed() {
-                        if selected {
-                            self.staged_discard_selection.insert(f.path.clone());
-                        } else {
-                            self.staged_discard_selection.remove(&f.path);
-                        }
-                    }
                     match self.work_row(ui, acts, f, &[("minus", "Unstage")], true) {
+                        RowClick::Open if ui.input(|i| i.modifiers.ctrl) => {
+                            toggle_discard_selection(&mut self.staged_discard_selection, &f.path)
+                        }
                         RowClick::Open => acts.push(Action::OpenDiff(DiffKey::Work(f.clone()))),
                         RowClick::Button(_) => {
                             acts.push(stage_action("Unstage", vec![unstage_args(&head, &f.path)]))
@@ -891,6 +905,11 @@ fn discard_staged_dialog(paths: &HashSet<String>) -> Dialog {
     )
     .refresh(Refresh::Status)
 }
+fn toggle_discard_selection(selection: &mut HashSet<String>, path: &str) {
+    if !selection.insert(path.to_owned()) {
+        selection.remove(path);
+    }
+}
 
 fn discard_all_dialog(files: &[StatusFile]) -> Dialog {
     let mut commands = Vec::new();
@@ -925,6 +944,45 @@ fn discard_all_dialog(files: &[StatusFile]) -> Dialog {
         "Discard all unstaged changes",
         format!("Discard changes to {} file(s), including untracked files? This can't be undone.", files.len()),
         "Discard all",
+        commands,
+        None,
+    )
+    .refresh(Refresh::Status)
+}
+fn discard_selected_dialog(files: &[StatusFile]) -> Dialog {
+    let mut commands = Vec::new();
+    let tracked: Vec<_> = files
+        .iter()
+        .filter(|f| f.area != Area::Untracked)
+        .map(|f| f.path.clone())
+        .collect();
+    let untracked: Vec<_> = files
+        .iter()
+        .filter(|f| f.area == Area::Untracked)
+        .map(|f| f.path.clone())
+        .collect();
+    if !tracked.is_empty() {
+        commands.push(
+            ["restore", "--source=HEAD", "--staged", "--worktree", "--"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(tracked)
+                .collect(),
+        );
+    }
+    if !untracked.is_empty() {
+        commands.push(
+            ["clean", "-f", "-q", "--"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(untracked)
+                .collect(),
+        );
+    }
+    Dialog::confirm(
+        "Discard selected changes",
+        format!("Discard staged and unstaged changes to {} selected file(s)? This can't be undone.", files.len()),
+        "Discard selected",
         commands,
         None,
     )
