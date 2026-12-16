@@ -579,15 +579,21 @@ impl RepoTab {
                     }
                 }
 
+                self.discard_selection.retain(|path| {
+                    self.work
+                        .unstaged
+                        .iter()
+                        .chain(&self.work.staged)
+                        .any(|f| &f.path == path)
+                });
                 let unstaged = &self.work.unstaged;
-                let selected_files: Vec<_> = self
-                    .work
-                    .unstaged
+                let selected_files: Vec<_> = unstaged
                     .iter()
                     .chain(&self.work.staged)
-                    .filter(|f| self.staged_discard_selection.contains(&f.path))
+                    .filter(|f| self.discard_selection.contains(&f.path))
                     .cloned()
                     .collect();
+                let unborn = head.is_empty();
                 let (stage_all, discard_all) = list_header(
                     ui,
                     "UNSTAGED",
@@ -604,9 +610,9 @@ impl RepoTab {
                     acts.push(Action::Dialog(if selected_files.is_empty() {
                         discard_all_dialog(unstaged)
                     } else {
-                        discard_selected_dialog(&selected_files)
+                        discard_selected_dialog(&selected_files, unborn)
                     }));
-                    self.staged_discard_selection.clear();
+                    self.discard_selection.clear();
                 }
                 for f in unstaged {
                     match self.work_row(
@@ -616,10 +622,13 @@ impl RepoTab {
                         &[("undo-2", "Discard changes…"), ("plus", "Stage")],
                         true,
                     ) {
-                        RowClick::Open if ui.input(|i| i.modifiers.ctrl) => {
-                            toggle_discard_selection(&mut self.staged_discard_selection, &f.path)
+                        RowClick::Open if ui.input(|i| i.modifiers.command) => {
+                            toggle_discard_selection(&mut self.discard_selection, &f.path)
                         }
-                        RowClick::Open => acts.push(Action::OpenDiff(DiffKey::Work(f.clone()))),
+                        RowClick::Open => {
+                            self.discard_selection.clear();
+                            acts.push(Action::OpenDiff(DiffKey::Work(f.clone())))
+                        }
                         RowClick::Button(0) => acts.push(Action::Dialog(discard_dialog(f))),
                         RowClick::Button(_) => {
                             acts.push(stage_action("Stage", vec![vec!["add", "--", &f.path]]))
@@ -631,17 +640,13 @@ impl RepoTab {
                     empty_hint(ui, "Nothing to stage");
                 }
 
-                let staged = self.work.staged.clone();
-                self.staged_discard_selection.retain(|path| {
-                    self.work.staged.iter().chain(&self.work.unstaged).any(|f| &f.path == path)
-                });
+                let staged = &self.work.staged;
                 let (unstage_all, discard_selected) = list_header(
                     ui,
                     "STAGED",
                     staged.len(),
                     (!staged.is_empty() && idle).then_some("Unstage all"),
-                    (!self.staged_discard_selection.is_empty() && idle)
-                        .then_some("Discard selected…"),
+                    (!selected_files.is_empty() && idle).then_some("Discard selected…"),
                 );
                 if unstage_all {
                     let all: Vec<&str> = if head.is_empty() {
@@ -652,17 +657,18 @@ impl RepoTab {
                     acts.push(stage_action("Unstage all", vec![all]));
                 }
                 if discard_selected {
-                    acts.push(Action::Dialog(discard_staged_dialog(
-                        &self.staged_discard_selection,
-                    )));
-                    self.staged_discard_selection.clear();
+                    acts.push(Action::Dialog(discard_selected_dialog(&selected_files, unborn)));
+                    self.discard_selection.clear();
                 }
-                for f in &staged {
+                for f in staged {
                     match self.work_row(ui, acts, f, &[("minus", "Unstage")], true) {
-                        RowClick::Open if ui.input(|i| i.modifiers.ctrl) => {
-                            toggle_discard_selection(&mut self.staged_discard_selection, &f.path)
+                        RowClick::Open if ui.input(|i| i.modifiers.command) => {
+                            toggle_discard_selection(&mut self.discard_selection, &f.path)
                         }
-                        RowClick::Open => acts.push(Action::OpenDiff(DiffKey::Work(f.clone()))),
+                        RowClick::Open => {
+                            self.discard_selection.clear();
+                            acts.push(Action::OpenDiff(DiffKey::Work(f.clone())))
+                        }
                         RowClick::Button(_) => {
                             acts.push(stage_action("Unstage", vec![unstage_args(&head, &f.path)]))
                         }
@@ -686,7 +692,8 @@ impl RepoTab {
         double_stages: bool,
     ) -> RowClick {
         let key = DiffKey::Work(f.clone());
-        let selected = self.open_key() == Some(&key);
+        let selected =
+            self.open_key() == Some(&key) || self.discard_selection.contains(&f.path);
         let buttons = if self.busy_op.is_none() { buttons } else { &[] };
         let r = widgets::file_row(
             ui,
@@ -884,27 +891,6 @@ fn discard_dialog(f: &StatusFile) -> Dialog {
         .refresh(Refresh::Status)
     }
 }
-fn discard_staged_dialog(paths: &HashSet<String>) -> Dialog {
-    let mut command = vec![
-        "restore".to_owned(),
-        "--source=HEAD".to_owned(),
-        "--staged".to_owned(),
-        "--worktree".to_owned(),
-        "--".to_owned(),
-    ];
-    command.extend(paths.iter().cloned());
-    Dialog::confirm(
-        "Discard selected staged changes",
-        format!(
-            "Discard staged and unstaged changes to {} selected file(s)? This can't be undone.",
-            paths.len()
-        ),
-        "Discard",
-        vec![command],
-        None,
-    )
-    .refresh(Refresh::Status)
-}
 fn toggle_discard_selection(selection: &mut HashSet<String>, path: &str) {
     if !selection.insert(path.to_owned()) {
         selection.remove(path);
@@ -949,26 +935,42 @@ fn discard_all_dialog(files: &[StatusFile]) -> Dialog {
     )
     .refresh(Refresh::Status)
 }
-fn discard_selected_dialog(files: &[StatusFile]) -> Dialog {
+fn discard_selected_ops(files: &[StatusFile], unborn: bool) -> Vec<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut tracked = Vec::new();
+    let mut untracked = Vec::new();
+    for file in files {
+        if !seen.insert(file.path.as_str()) {
+            continue;
+        }
+        if file.area == Area::Untracked {
+            untracked.push(file.path.clone());
+        } else {
+            tracked.push(file.path.clone());
+            if let Some(old_path) = &file.old_path
+                && seen.insert(old_path.as_str())
+            {
+                tracked.push(old_path.clone());
+            }
+        }
+    }
     let mut commands = Vec::new();
-    let tracked: Vec<_> = files
-        .iter()
-        .filter(|f| f.area != Area::Untracked)
-        .map(|f| f.path.clone())
-        .collect();
-    let untracked: Vec<_> = files
-        .iter()
-        .filter(|f| f.area == Area::Untracked)
-        .map(|f| f.path.clone())
-        .collect();
     if !tracked.is_empty() {
-        commands.push(
-            ["restore", "--source=HEAD", "--staged", "--worktree", "--"]
-                .into_iter()
-                .map(str::to_owned)
-                .chain(tracked)
-                .collect(),
-        );
+        let mut command = if unborn {
+            ["rm", "-r", "-f", "-q", "--"].map(str::to_owned).to_vec()
+        } else {
+            [
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        command.extend(tracked);
+        commands.push(command);
     }
     if !untracked.is_empty() {
         commands.push(
@@ -979,11 +981,19 @@ fn discard_selected_dialog(files: &[StatusFile]) -> Dialog {
                 .collect(),
         );
     }
+    commands
+}
+fn discard_selected_dialog(files: &[StatusFile], unborn: bool) -> Dialog {
+    let count = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<HashSet<_>>()
+        .len();
     Dialog::confirm(
         "Discard selected changes",
-        format!("Discard staged and unstaged changes to {} selected file(s)? This can't be undone.", files.len()),
+        format!("Discard all changes to {count} selected file(s), staged and unstaged? New files are deleted. This can't be undone."),
         "Discard selected",
-        commands,
+        discard_selected_ops(files, unborn),
         None,
     )
     .refresh(Refresh::Status)
@@ -1124,13 +1134,13 @@ fn list_header(
         t.text_faint,
     );
     let mut clicked = (false, false);
+    let mut right = rect.right() - 12.0;
     for (index, label) in [button, second_button].into_iter().enumerate() {
         let Some(label) = label else { continue };
         let galley = p.layout_no_wrap(label.to_owned(), theme::medium(11.5), t.accent);
-        let b = egui::Rect::from_center_size(
-            pos2(rect.right() - 12.0 - galley.size().x / 2.0 - 6.0 - index as f32 * 95.0, y),
-            vec2(galley.size().x + 12.0, 22.0),
-        );
+        let w = galley.size().x + 12.0;
+        let b = egui::Rect::from_min_max(pos2(right - w, y - 11.0), pos2(right, y + 11.0));
+        right = b.left() - 4.0;
         let resp = ui.interact(b, ui.id().with(("list_btn", title, index)), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(b, t.radius_sm, t.hover);
@@ -1224,4 +1234,70 @@ fn reword_editor(ui: &mut Ui, reword: &mut Reword) -> Option<bool> {
         out = Some(false);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discard_selected_ops;
+    use crate::git::{Area, StatusFile};
+
+    fn file(path: &str, old_path: Option<&str>, code: char, area: Area) -> StatusFile {
+        StatusFile {
+            path: path.to_owned(),
+            old_path: old_path.map(str::to_owned),
+            code,
+            area,
+        }
+    }
+
+    #[test]
+    fn discard_selected_dedupes_and_splits_untracked() {
+        let files = [
+            file("a.txt", None, 'M', Area::Unstaged),
+            file("a.txt", None, 'M', Area::Staged),
+            file("b.txt", None, 'A', Area::Staged),
+            file("c.txt", None, '?', Area::Untracked),
+        ];
+        assert_eq!(
+            discard_selected_ops(&files, false),
+            [
+                vec![
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    "a.txt",
+                    "b.txt",
+                ],
+                vec!["clean", "-f", "-q", "--", "c.txt"],
+            ]
+        );
+    }
+
+    #[test]
+    fn discard_selected_restores_rename_source() {
+        let files = [file("new.rs", Some("old.rs"), 'R', Area::Staged)];
+        assert_eq!(
+            discard_selected_ops(&files, false),
+            [vec![
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                "new.rs",
+                "old.rs",
+            ]]
+        );
+    }
+
+    #[test]
+    fn discard_selected_without_commits_removes_files() {
+        let files = [file("b.txt", None, 'A', Area::Staged)];
+        assert_eq!(
+            discard_selected_ops(&files, true),
+            [vec!["rm", "-r", "-f", "-q", "--", "b.txt"]]
+        );
+    }
 }

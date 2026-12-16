@@ -501,7 +501,8 @@ pub struct RepoTab {
     diff_successor: Option<git::StatusFile>,
     pub(crate) graph_filter: BranchFilter,
     last_fetch: Instant,
-    staged_discard_selection: HashSet<String>,
+    /// Changed files Ctrl+clicked in the Changes panel, to discard together.
+    discard_selection: HashSet<String>,
 
     terminals: Vec<Terminal>,
     active_terminal: usize,
@@ -592,7 +593,7 @@ impl RepoTab {
             diff_successor: None,
             graph_filter: BranchFilter::default(),
             last_fetch: Instant::now(),
-            staged_discard_selection: HashSet::new(),
+            discard_selection: HashSet::new(),
             terminals: Vec::new(),
             active_terminal: 0,
             terminal_open: false,
@@ -1574,15 +1575,16 @@ impl RepoTab {
             self.status = Some(("Push needs a checked-out branch".to_owned(), true));
             return;
         };
-        let has_upstream = self
+        let upstream = self
             .refs
             .local
             .iter()
-            .any(|b| b.name == current && !b.upstream.is_empty() && !b.upstream_gone());
-        if has_upstream {
+            .find(|b| b.name == current && !b.upstream.is_empty() && !b.upstream_gone())
+            .map(|b| b.upstream.clone());
+        if let Some(upstream) = upstream {
             self.run_ops(
                 "Push",
-                ops(&[&["push"]]),
+                vec![push_args(&upstream, &self.remotes)],
                 Refresh::All,
                 OpKind::Normal(Undo::None, String::new()),
                 ctx,
@@ -3262,6 +3264,25 @@ fn headline(msg: &str) -> String {
         format!("{label}: {line}")
     }
 }
+fn push_args(upstream: &str, remotes: &[Remote]) -> Vec<String> {
+    let remote = remotes
+        .iter()
+        .filter_map(|r| {
+            upstream
+                .strip_prefix(&format!("{}/", r.name))
+                .map(|branch| (r.name.as_str(), branch))
+        })
+        .max_by_key(|(name, _)| name.len());
+    match remote {
+        Some((name, branch)) => vec![
+            "push".to_owned(),
+            name.to_owned(),
+            format!("HEAD:refs/heads/{branch}"),
+        ],
+        None => vec!["push".to_owned()],
+    }
+}
+
 
 /// A hash as the UI shows it: its first 8 characters.
 pub(crate) fn short(hash: &str) -> &str {
@@ -3305,8 +3326,25 @@ mod tests {
         assert_eq!(args("code", None), os(&["src/a.rs"]));
     }
 
-    use super::{DiffKey, DiffView, headline, successor};
+    use super::{DiffKey, DiffView, headline, push_args, successor};
     use crate::git;
+
+    #[test]
+    fn push_targets_the_upstream_remote_branch_even_when_names_differ() {
+        let remote = |name: &str| git::Remote {
+            name: name.to_owned(),
+            url: String::new(),
+        };
+        assert_eq!(
+            push_args("fork/feat/push-selected-branch", &[remote("origin"), remote("fork")]),
+            ["push", "fork", "HEAD:refs/heads/feat/push-selected-branch"]
+        );
+        assert_eq!(
+            push_args("fork/extra/main", &[remote("fork"), remote("fork/extra")]),
+            ["push", "fork/extra", "HEAD:refs/heads/main"]
+        );
+        assert_eq!(push_args("main", &[remote("fork")]), ["push"]);
+    }
 
     #[test]
     fn the_next_file_follows_one_staged_away() {
