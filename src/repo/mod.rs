@@ -2724,12 +2724,39 @@ impl RepoTab {
                         });
                     }
                 });
-            if icons::tool_button_count(ui, "arrow-up-from-line", "Push", ahead, idle && has_remote)
-                .on_hover_text("Push the current branch (publishes it if it has no upstream yet)")
-                .clicked()
-            {
-                acts.push(Action::Push);
-            }
+            let push = icons::tool_button_count(
+                ui,
+                "arrow-up-from-line",
+                "Push",
+                ahead,
+                idle && has_remote,
+            )
+            .on_hover_text("Choose a local branch and remote to push");
+            egui::Popup::menu(&push)
+                .style(crate::theme::menu_style)
+                .show(|ui| {
+                    if self.refs.current.is_some() && ui.button("Current branch").clicked() {
+                        acts.push(Action::Push);
+                    }
+                    for remote in &self.remotes {
+                        ui.menu_button(&remote.name, |ui| {
+                            for branch in &self.refs.local {
+                                if ui.button(&branch.name).clicked() {
+                                    acts.push(Action::Ops {
+                                        label: format!("Push {} to {}", branch.name, remote.name),
+                                        ops: ops(&[&[
+                                            "push",
+                                            "-u",
+                                            &remote.name,
+                                            &branch.name,
+                                        ]]),
+                                        refresh: Refresh::All,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
             widgets::toolbar_separator(ui);
             let head = self.refs.head.clone();
             if icons::tool_button(ui, "git-branch-plus", "Branch", idle && !head.is_empty())
